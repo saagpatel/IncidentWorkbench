@@ -22,6 +22,19 @@ class MetricsResult(BaseModel):
     by_month: dict[str, int] = Field(default_factory=dict)
     by_assignee: dict[str, int] = Field(default_factory=dict)
     by_project: dict[str, int] = Field(default_factory=dict)
+    # Five-interval means (hours), computed over incidents where the
+    # relevant lifecycle timestamps are present (federation port).
+    mean_detection_hours: float | None = None
+    mean_awareness_lag_hours: float | None = None
+    mean_acknowledge_hours: float | None = None
+    mean_mitigation_hours: float | None = None
+    # Pain scoring and repeat-offender rollups (deterministic top-10).
+    total_pain_units: int | None = None
+    by_vendor: dict[str, int] = Field(default_factory=dict)
+    by_service: dict[str, int] = Field(default_factory=dict)
+    pain_by_vendor: dict[str, int] = Field(default_factory=dict)
+    pain_by_service: dict[str, int] = Field(default_factory=dict)
+    interval_warnings: list[str] = Field(default_factory=list)
 
 
 class ReportResult(BaseModel):
