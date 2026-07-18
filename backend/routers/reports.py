@@ -8,6 +8,7 @@ from typing import Annotated
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 
 from config import settings
@@ -19,6 +20,7 @@ from models.federation import (
     IncidentValidationReportItem,
     SanitizedExportManifest,
     SanitizedExportResult,
+    SanitizedImportSummary,
 )
 from models.report import MetricsResult, ReportResult
 from security.auth import AuthUser, require_roles_dependency
@@ -28,6 +30,7 @@ from services.ollama_client import OllamaClient
 from services.sanitize import (
     SanitizeError,
     export_sanitized_dataset,
+    import_sanitized_dataset,
     inspect_sanitized_dataset,
 )
 from services.summarizer import ClusterSummarizer
@@ -321,3 +324,32 @@ async def sanitized_inspect(
         raise HTTPException(
             status_code=400, detail={"code": exc.code, "message": exc.message}
         ) from exc
+
+
+@router.post("/sanitized-import")
+async def sanitized_import(
+    request: SanitizedInspectRequest, current_user: AdminUser
+) -> SanitizedImportSummary:
+    """Load a sanitized dataset into an empty database. Destructive; admin-only."""
+    del current_user
+    root = _sanitized_export_root().resolve()
+    candidate = (root / request.folder).resolve()
+    if candidate == root or not candidate.is_relative_to(root):
+        raise HTTPException(
+            status_code=400, detail="folder must be within the sanitized export root"
+        )
+    conn = db.get_connection()
+    try:
+        # Hashing, an N-row insert loop, and a full re-validation pass are far
+        # more synchronous work than the sibling sanitized-* routes do; running
+        # it inline would block the whole worker for every import.
+        return await run_in_threadpool(import_sanitized_dataset, conn, candidate)
+    except SanitizeError as exc:
+        # A populated database is a conflict the caller can resolve; every other
+        # failure means the dataset itself is unusable.
+        status = 409 if exc.code == "INGEST_SANITIZED_DB_NOT_EMPTY" else 400
+        raise HTTPException(
+            status_code=status, detail={"code": exc.code, "message": exc.message}
+        ) from exc
+    finally:
+        conn.close()

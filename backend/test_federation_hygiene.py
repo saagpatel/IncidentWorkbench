@@ -6,6 +6,7 @@ Run in isolation: `pytest test_federation_hygiene.py` (sibling test_* files
 are live-DB scripts, not pytest suites).
 """
 
+import hashlib
 import json
 
 import pytest
@@ -14,6 +15,7 @@ from database import Database
 from services.sanitize import (
     SanitizeError,
     export_sanitized_dataset,
+    import_sanitized_dataset,
     inspect_sanitized_dataset,
 )
 from services.validation_report import validate_all_incidents
@@ -191,3 +193,241 @@ class TestSanitizedInspect:
         with pytest.raises(SanitizeError) as exc:
             inspect_sanitized_dataset(tmp_path / "does-not-exist")
         assert exc.value.code == "INGEST_SANITIZED_NOT_DIR"
+
+
+def _reseal(dataset_dir):
+    """Recompute manifest hashes/sizes so tampering reaches the guard under test.
+
+    Without this, any edit to incidents.json dies at the hash check and the
+    metrics/count guards are never exercised — a false-oracle trap.
+    """
+    manifest = json.loads((dataset_dir / "sanitized_manifest.json").read_text())
+    for info in manifest["files"]:
+        raw = (dataset_dir / info["filename"]).read_bytes()
+        info["sha256"] = hashlib.sha256(raw).hexdigest()
+        info["bytes"] = len(raw)
+    (dataset_dir / "sanitized_manifest.json").write_text(json.dumps(manifest, indent=2))
+
+
+class TestSanitizedImport:
+    def _export(self, conn, tmp_path):
+        _seed_two(conn)
+        export_sanitized_dataset(conn, tmp_path, "2026-01-03T12:00:00Z", "test-1.0")
+        return tmp_path / "IncidentWorkbenchSanitized_2026_01_03T12_00_00Z"
+
+    def _fresh(self, tmp_path, name="fresh.db"):
+        db = Database(db_path=tmp_path / name)
+        db.run_migrations()
+        return db.get_connection()
+
+    def test_import_into_empty_db_inserts_all(self, conn, tmp_path):
+        export_dir = self._export(conn, tmp_path)
+        target = self._fresh(tmp_path)
+        try:
+            summary = import_sanitized_dataset(target, export_dir)
+            assert summary.inserted_incidents == 2
+            rows = target.execute(
+                "SELECT external_id, source, title FROM incidents ORDER BY external_id"
+            ).fetchall()
+            assert [r["external_id"] for r in rows] == ["INC_001", "INC_002"]
+            assert {r["source"] for r in rows} == {"sanitized"}
+            assert [r["title"] for r in rows] == ["Incident INC_001", "Incident INC_002"]
+        finally:
+            target.close()
+
+    def test_export_import_export_is_byte_stable(self, conn, tmp_path):
+        """The real round-trip oracle: re-exporting an imported dataset reproduces it.
+
+        This is what proves detection_source survives the raw_data round-trip
+        and that every carried field lands in a column the export reads back.
+        """
+        export_dir = self._export(conn, tmp_path)
+        target = self._fresh(tmp_path)
+        try:
+            import_sanitized_dataset(target, export_dir)
+            second_root = tmp_path / "second"
+            second_root.mkdir()
+            export_sanitized_dataset(target, second_root, "2026-01-03T12:00:00Z", "test-1.0")
+            again = second_root / "IncidentWorkbenchSanitized_2026_01_03T12_00_00Z"
+            assert json.loads((again / "incidents.json").read_text()) == json.loads(
+                (export_dir / "incidents.json").read_text()
+            )
+        finally:
+            target.close()
+
+    def test_refuses_when_incidents_present(self, conn, tmp_path):
+        export_dir = self._export(conn, tmp_path)
+        with pytest.raises(SanitizeError) as exc:
+            import_sanitized_dataset(conn, export_dir)
+        assert exc.value.code == "INGEST_SANITIZED_DB_NOT_EMPTY"
+
+    def test_refuses_when_only_derived_table_populated(self, conn, tmp_path):
+        """Deviation 3 must be load-bearing: an empty incidents table is not enough.
+
+        A leftover cluster run would otherwise survive the import and reference
+        incidents that no longer exist.
+        """
+        export_dir = self._export(conn, tmp_path)
+        target = self._fresh(tmp_path)
+        try:
+            target.execute(
+                "INSERT INTO cluster_runs (n_clusters, method, parameters) VALUES (2, 'kmeans', '{}')"
+            )
+            target.commit()
+            with pytest.raises(SanitizeError) as exc:
+                import_sanitized_dataset(target, export_dir)
+            assert exc.value.code == "INGEST_SANITIZED_DB_NOT_EMPTY"
+            assert "cluster_runs=1" in exc.value.message
+        finally:
+            target.close()
+
+    def test_tampered_metrics_rejected_and_db_untouched(self, conn, tmp_path):
+        """Validation runs before the first INSERT, so nothing is left behind."""
+        export_dir = self._export(conn, tmp_path)
+        incidents = json.loads((export_dir / "incidents.json").read_text())
+        incidents[1]["metrics"]["mttr_seconds"] = 999999
+        (export_dir / "incidents.json").write_text(json.dumps(incidents, indent=2))
+        _reseal(export_dir)
+
+        target = self._fresh(tmp_path)
+        try:
+            with pytest.raises(SanitizeError) as exc:
+                import_sanitized_dataset(target, export_dir)
+            assert exc.value.code == "INGEST_SANITIZED_METRICS_MISMATCH"
+            # The first incident was valid; it must NOT have been inserted.
+            assert target.execute("SELECT COUNT(*) FROM incidents").fetchone()[0] == 0
+        finally:
+            target.close()
+
+    def test_manifest_count_mismatch_rejected(self, conn, tmp_path):
+        export_dir = self._export(conn, tmp_path)
+        incidents = json.loads((export_dir / "incidents.json").read_text())
+        (export_dir / "incidents.json").write_text(json.dumps(incidents[:1], indent=2))
+        _reseal(export_dir)
+
+        target = self._fresh(tmp_path)
+        try:
+            with pytest.raises(SanitizeError) as exc:
+                import_sanitized_dataset(target, export_dir)
+            assert exc.value.code == "INGEST_SANITIZED_INCIDENT_COUNT_MISMATCH"
+        finally:
+            target.close()
+
+    def test_clean_import_reports_only_redaction_warning(self, conn, tmp_path):
+        export_dir = self._export(conn, tmp_path)
+        target = self._fresh(tmp_path)
+        try:
+            summary = import_sanitized_dataset(target, export_dir)
+            codes = [w.code for w in summary.import_warnings]
+            assert codes == ["INGEST_SANITIZED_TITLE_REDACTED"]
+        finally:
+            target.close()
+
+    def test_warning_drift_surfaces_as_warning_not_error(self, conn, tmp_path):
+        """A doctored warnings.json degrades to a reported mismatch, not a failure.
+
+        Warnings are advisory metadata; unlike metrics they must not block a
+        dataset whose incidents are otherwise sound.
+        """
+        export_dir = self._export(conn, tmp_path)
+        warnings = json.loads((export_dir / "warnings.json").read_text())
+        warnings.append({"incident_key": "INC_001", "code": "FABRICATED_CODE"})
+        (export_dir / "warnings.json").write_text(json.dumps(warnings, indent=2))
+        _reseal(export_dir)
+
+        target = self._fresh(tmp_path)
+        try:
+            summary = import_sanitized_dataset(target, export_dir)
+            assert summary.inserted_incidents == 2
+            mismatch = [
+                w for w in summary.import_warnings if w.code == "INGEST_SANITIZED_WARNINGS_MISMATCH"
+            ]
+            assert len(mismatch) == 1
+            assert "FABRICATED_CODEx1" in mismatch[0].details
+        finally:
+            target.close()
+
+    def test_round_trip_stable_past_single_letter_labels(self, conn, tmp_path):
+        """Round-trip stability must hold past 26 distinct vendors, not just at n=2.
+
+        `_pseudo_map` assigns A..Z then AA, AB, ... Re-running it over its own
+        output re-sorts lexicographically ("VENDOR_AA" < "VENDOR_B"), which
+        renamed 26 of 27 vendors on the second export until the map was made
+        idempotent. The 2-incident round-trip test cannot see this.
+        """
+        for i in range(30):
+            _insert(
+                conn,
+                f"INC-{i:03d}",
+                vendor=f"vendor-{i:02d}",
+                service=f"service-{i:02d}",
+                occurred_at="2026-01-01T00:00:00+00:00",
+                resolved_at="2026-01-01T02:00:00+00:00",
+            )
+        export_sanitized_dataset(conn, tmp_path, "2026-01-03T12:00:00Z", "test-1.0")
+        first = tmp_path / "IncidentWorkbenchSanitized_2026_01_03T12_00_00Z"
+        # Sanity: the export really did exceed single-letter labels.
+        vendors = {i["vendor"] for i in json.loads((first / "incidents.json").read_text())}
+        assert any(len(v.split("_")[1]) > 1 for v in vendors)
+
+        target = self._fresh(tmp_path)
+        try:
+            import_sanitized_dataset(target, first)
+            second_root = tmp_path / "second"
+            second_root.mkdir()
+            export_sanitized_dataset(target, second_root, "2026-01-03T12:00:00Z", "test-1.0")
+            again = second_root / "IncidentWorkbenchSanitized_2026_01_03T12_00_00Z"
+            assert json.loads((again / "incidents.json").read_text()) == json.loads(
+                (first / "incidents.json").read_text()
+            )
+        finally:
+            target.close()
+
+    def test_duplicate_incident_key_rejected_as_typed_error(self, conn, tmp_path):
+        """A repeated key must not escape as a raw sqlite3.IntegrityError -> 500."""
+        export_dir = self._export(conn, tmp_path)
+        incidents = json.loads((export_dir / "incidents.json").read_text())
+        incidents[1]["incident_key"] = incidents[0]["incident_key"]
+        (export_dir / "incidents.json").write_text(json.dumps(incidents, indent=2))
+        _reseal(export_dir)
+
+        target = self._fresh(tmp_path)
+        try:
+            with pytest.raises(SanitizeError) as exc:
+                import_sanitized_dataset(target, export_dir)
+            assert exc.value.code == "INGEST_SANITIZED_DUPLICATE_INCIDENT_KEY"
+            assert target.execute("SELECT COUNT(*) FROM incidents").fetchone()[0] == 0
+        finally:
+            target.close()
+
+    def test_bytes_changed_after_inspection_are_rejected(self, conn, tmp_path):
+        """The parse must re-verify the bytes it reads, not trust the earlier hash.
+
+        Simulates the concurrent-write window between inspect and parse by
+        rewriting the file with content whose length matches the manifest, so
+        only a genuine re-hash of the parsed buffer can catch it.
+        """
+        from services.sanitize import _verified_payload, read_sanitized_manifest
+
+        export_dir = self._export(conn, tmp_path)
+        manifest = read_sanitized_manifest(export_dir)
+        original = (export_dir / "incidents.json").read_bytes()
+        swapped = bytearray(original)
+        swapped[-2] = ord(" ") if swapped[-2] != ord(" ") else ord("\n")
+        (export_dir / "incidents.json").write_bytes(bytes(swapped))
+
+        with pytest.raises(SanitizeError) as exc:
+            _verified_payload(export_dir, manifest, "incidents.json")
+        assert exc.value.code == "INGEST_SANITIZED_MANIFEST_HASH_MISMATCH"
+
+    def test_malformed_incidents_json_rejected(self, conn, tmp_path):
+        export_dir = self._export(conn, tmp_path)
+        (export_dir / "incidents.json").write_text('{"not": "a list"}')
+        _reseal(export_dir)
+        target = self._fresh(tmp_path)
+        try:
+            with pytest.raises(SanitizeError) as exc:
+                import_sanitized_dataset(target, export_dir)
+            assert exc.value.code == "INGEST_SANITIZED_DECODE_FAILED"
+        finally:
+            target.close()

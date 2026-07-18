@@ -167,3 +167,15 @@ class SanitizedExportResult(BaseModel):
 
     export_dir: str
     incident_count: int
+
+
+class SanitizedImportSummary(BaseModel):
+    """Outcome of loading a sanitized dataset into an empty database.
+
+    No `inserted_timeline_events` counterpart to IncidentReview's summary:
+    IncidentWorkbench has no timeline-event store, so the dataset never
+    carries them and reporting a hardcoded zero would be noise.
+    """
+
+    inserted_incidents: int = 0
+    import_warnings: list[ValidationWarning] = Field(default_factory=list)
