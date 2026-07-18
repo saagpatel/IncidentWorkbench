@@ -23,6 +23,7 @@ from models.federation import (
     SanitizedImportSummary,
 )
 from models.report import MetricsResult, ReportResult
+from observability.audit import record_audit_event
 from security.auth import AuthUser, require_roles_dependency
 from services.docx_generator import DocxGenerator
 from services.metrics import MetricsCalculator
@@ -38,6 +39,8 @@ from services.validation_report import validate_all_incidents
 
 router = APIRouter(prefix="/reports", tags=["reports"])
 AdminUser = Annotated[AuthUser, Depends(require_roles_dependency({"admin"}))]
+
+_SANITIZED_IMPORT_ACTION = "reports.sanitized_import"
 
 
 def _sanitized_export_root() -> Path:
@@ -331,25 +334,63 @@ async def sanitized_import(
     request: SanitizedInspectRequest, current_user: AdminUser
 ) -> SanitizedImportSummary:
     """Load a sanitized dataset into an empty database. Destructive; admin-only."""
-    del current_user
     root = _sanitized_export_root().resolve()
     candidate = (root / request.folder).resolve()
     if candidate == root or not candidate.is_relative_to(root):
+        # Audited before the guard returns: a rejected traversal attempt against
+        # a destructive endpoint is exactly the thing worth having a record of.
+        record_audit_event(
+            _SANITIZED_IMPORT_ACTION,
+            actor=current_user,
+            outcome="failed",
+            detail={"folder": request.folder, "reason": "path outside export root"},
+        )
         raise HTTPException(
             status_code=400, detail="folder must be within the sanitized export root"
         )
+
+    record_audit_event(
+        _SANITIZED_IMPORT_ACTION,
+        actor=current_user,
+        outcome="attempted",
+        detail={"folder": request.folder},
+    )
     conn = db.get_connection()
     try:
         # Hashing, an N-row insert loop, and a full re-validation pass are far
         # more synchronous work than the sibling sanitized-* routes do; running
         # it inline would block the whole worker for every import.
-        return await run_in_threadpool(import_sanitized_dataset, conn, candidate)
+        summary = await run_in_threadpool(import_sanitized_dataset, conn, candidate)
     except SanitizeError as exc:
+        record_audit_event(
+            _SANITIZED_IMPORT_ACTION,
+            actor=current_user,
+            outcome="failed",
+            detail={"folder": request.folder, "code": exc.code},
+        )
         # A populated database is a conflict the caller can resolve; every other
         # failure means the dataset itself is unusable.
         status = 409 if exc.code == "INGEST_SANITIZED_DB_NOT_EMPTY" else 400
         raise HTTPException(
             status_code=status, detail={"code": exc.code, "message": exc.message}
         ) from exc
+    except BaseException:
+        # An unexpected failure is the case an audit trail matters most for;
+        # re-raised untouched so the generic handler still owns the response.
+        record_audit_event(
+            _SANITIZED_IMPORT_ACTION,
+            actor=current_user,
+            outcome="failed",
+            detail={"folder": request.folder, "code": "UNEXPECTED"},
+        )
+        raise
     finally:
         conn.close()
+
+    record_audit_event(
+        _SANITIZED_IMPORT_ACTION,
+        actor=current_user,
+        outcome="succeeded",
+        detail={"folder": request.folder, "inserted_incidents": summary.inserted_incidents},
+    )
+    return summary
