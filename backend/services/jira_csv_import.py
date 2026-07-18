@@ -21,10 +21,12 @@ by IncidentWorkbench's narrower schema (documented, not silent):
    start timestamp is absent or unparseable is skipped with a warning rather
    than stored with a null start (IncidentReview allows a null start_ts).
 
-Timestamp normalization mirrors qir_core::normalize::timestamps exactly: a
-deterministic allowlist (RFC3339 -> canonical UTC silently; four timezone-less
-ISO forms -> assume UTC with an INGEST_TS_NORMALIZED warning; anything else ->
-INGEST_TS_UNPARSEABLE). No fuzzy parsing.
+Timestamp normalization follows qir_core::normalize::timestamps' deterministic
+allowlist (RFC3339 -> canonical UTC silently; four timezone-less ISO forms ->
+assume UTC; anything else -> INGEST_TS_UNPARSEABLE). No fuzzy parsing. The one
+difference: qir_core emits two codes for the timezone-less case
+(INGEST_TS_TZ_ASSUMED_UTC then INGEST_TS_NORMALIZED); this consolidates them
+into a single INGEST_TS_NORMALIZED warning carrying the same information.
 """
 
 import csv
@@ -32,7 +34,7 @@ import hashlib
 import io
 import json
 from datetime import datetime, timezone
-from sqlite3 import Connection
+from sqlite3 import Connection, IntegrityError
 
 from models.federation import (
     JiraCsvMapping,
@@ -108,9 +110,16 @@ def _cell(headers: list[str], row: list[str], header_name: str | None) -> str | 
     return value or None
 
 
-def _map_severity(raw: str | None) -> str:
-    if not raw:
-        return "UNKNOWN"
+def _map_severity(raw: str | None) -> str | None:
+    """Map a severity cell to a Severity enum value.
+
+    Returns None when the cell is absent (so preserve-on-empty can keep a
+    stored severity on update, mirroring qir_core's
+    `incoming.severity.or_else(existing)`); a present-but-unrecognized value
+    maps to UNKNOWN. INSERT coalesces None -> UNKNOWN to satisfy NOT NULL.
+    """
+    if raw is None:
+        return None
     return _SEVERITY_ALIASES.get(raw.strip().upper(), "UNKNOWN")
 
 
@@ -188,20 +197,19 @@ def _normalize_title(title: str) -> str:
     return " ".join(title.split()).strip().lower()
 
 
-def _fingerprint(title: str, timestamps: dict[str, str | None]) -> str:
-    """Stable fingerprint from normalized title + primary timestamps.
+def _fingerprint(title: str, occurred_at: str) -> str:
+    """Stable fingerprint from normalized title + the incident start time.
 
-    Mirrors qir_core::ingest::jira_csv::fingerprint (title + start,
-    first_observed, ack, mitigate, resolve; missing -> empty).
+    Deviates deliberately from qir_core::ingest::jira_csv::fingerprint, which
+    also folds in the downstream timestamps (first_observed/ack/mitigate/
+    resolve). Those change between quarterly exports as an incident progresses,
+    so using them here would break the synthetic-external_id stability this
+    fingerprint underpins: a now-resolved incident would hash differently on
+    re-import and silently duplicate. title + occurred_at are both fixed for a
+    given incident, so the synthetic id stays stable across re-imports and the
+    row updates in place.
     """
-    payload = (
-        f"title={_normalize_title(title)}"
-        f"|start={timestamps.get('start_ts') or ''}"
-        f"|first_observed={timestamps.get('first_observed_ts') or ''}"
-        f"|ack={timestamps.get('ack_ts') or ''}"
-        f"|mitigate={timestamps.get('mitigate_ts') or ''}"
-        f"|resolve={timestamps.get('resolve_ts') or ''}"
-    )
+    payload = f"title={_normalize_title(title)}|start={occurred_at}"
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
@@ -217,16 +225,15 @@ def preview_jira_csv(csv_text: str, max_rows: int = 20) -> JiraCsvPreview:
 def import_jira_csv(conn: Connection, csv_text: str, mapping: JiraCsvMapping) -> JiraImportSummary:
     """Import incidents from a Jira CSV export under a column mapping.
 
-    Deterministic: rows are processed in file order; conflicts (duplicate
-    external id / fingerprint within one import) are surfaced, never merged
-    blindly. Updates preserve existing values for columns whose CSV cell is
-    empty (preserve-on-empty), mirroring qir_core's merge semantics.
+    Deterministic: rows are processed in file order; a duplicate external id
+    within one import is surfaced as a conflict, never merged blindly. Updates
+    preserve existing values for columns whose CSV cell is empty
+    (preserve-on-empty), mirroring qir_core's merge semantics.
     """
     warnings: list[ValidationWarning] = []
     conflicts: list[JiraImportConflict] = []
     inserted = updated = skipped = 0
     seen_external_ids: set[str] = set()
-    seen_fingerprints: set[str] = set()
 
     headers, rows = _read_rows(csv_text)
 
@@ -262,7 +269,7 @@ def import_jira_csv(conn: Connection, csv_text: str, mapping: JiraCsvMapping) ->
             skipped += 1
             continue
 
-        fingerprint = _fingerprint(title, timestamps)
+        fingerprint = _fingerprint(title, occurred_at)
         mapped_external_id = _cell(headers, row, mapping.external_id)
         external_id = mapped_external_id or f"csv:{fingerprint[:16]}"
 
@@ -277,19 +284,7 @@ def import_jira_csv(conn: Connection, csv_text: str, mapping: JiraCsvMapping) ->
             )
             skipped += 1
             continue
-        if fingerprint in seen_fingerprints:
-            conflicts.append(
-                JiraImportConflict(
-                    row=row_idx,
-                    reason="duplicate fingerprint within import",
-                    external_id=external_id,
-                    fingerprint=fingerprint,
-                )
-            )
-            skipped += 1
-            continue
         seen_external_ids.add(external_id)
-        seen_fingerprints.add(fingerprint)
 
         record = {
             "external_id": external_id,
@@ -320,33 +315,49 @@ def import_jira_csv(conn: Connection, csv_text: str, mapping: JiraCsvMapping) ->
 
         if existing is None:
             raw_data = json.dumps({"import": "jira_csv", "detection_source": detection_source})
-            conn.execute(
-                """
-                INSERT INTO incidents (
-                    external_id, source, severity, title, description,
-                    occurred_at, resolved_at, raw_data,
-                    detected_at, it_aware_at, acknowledged_at, mitigated_at,
-                    vendor, service, impact_pct, service_health_pct
-                ) VALUES (?, 'jira', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    record["external_id"],
-                    record["severity"],
-                    record["title"],
-                    record["description"],
-                    record["occurred_at"],
-                    record["resolved_at"],
-                    raw_data,
-                    record["detected_at"],
-                    record["it_aware_at"],
-                    record["acknowledged_at"],
-                    record["mitigated_at"],
-                    record["vendor"],
-                    record["service"],
-                    record["impact_pct"],
-                    record["service_health_pct"],
-                ),
-            )
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO incidents (
+                        external_id, source, severity, title, description,
+                        occurred_at, resolved_at, raw_data,
+                        detected_at, it_aware_at, acknowledged_at, mitigated_at,
+                        vendor, service, impact_pct, service_health_pct
+                    ) VALUES (?, 'jira', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        record["external_id"],
+                        record["severity"] or "UNKNOWN",
+                        record["title"],
+                        record["description"],
+                        record["occurred_at"],
+                        record["resolved_at"],
+                        raw_data,
+                        record["detected_at"],
+                        record["it_aware_at"],
+                        record["acknowledged_at"],
+                        record["mitigated_at"],
+                        record["vendor"],
+                        record["service"],
+                        record["impact_pct"],
+                        record["service_health_pct"],
+                    ),
+                )
+            except IntegrityError:
+                # Another writer inserted this (external_id, 'jira') between the
+                # SELECT above and here. Surface it as a conflict instead of
+                # crashing the batch, mirroring qir_core's unique-violation
+                # handling (jira_csv.rs is_unique_constraint_error).
+                conflicts.append(
+                    JiraImportConflict(
+                        row=row_idx,
+                        reason="unique constraint violation on insert (concurrent write)",
+                        external_id=external_id,
+                        fingerprint=fingerprint,
+                    )
+                )
+                skipped += 1
+                continue
             inserted += 1
         else:
             merged = _merge_preserve_on_empty(existing, record)
@@ -395,11 +406,15 @@ def _merge_preserve_on_empty(existing, incoming: dict) -> dict:
     """Keep the existing value wherever the incoming (CSV) value is empty.
 
     Mirrors qir_core::ingest::jira_csv::merge_preserve_on_empty: a missing CSV
-    cell must never overwrite a stored value with null. `title` is always
-    present by construction; severity coalesces (UNKNOWN counts as present).
+    cell must never overwrite a stored value with null. `title` and
+    `occurred_at` are always present by construction. `severity` is preserved
+    on empty too (it is None when the cell is absent), matching qir_core's
+    `incoming.severity.or_else(existing)` — a blank severity column must not
+    downgrade a stored SEV1 to UNKNOWN.
     """
     merged = dict(incoming)
     for key in (
+        "severity",
         "description",
         "resolved_at",
         "detected_at",

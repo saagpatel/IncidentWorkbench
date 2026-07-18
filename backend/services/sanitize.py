@@ -68,10 +68,18 @@ def _alpha_label(idx: int) -> str:
 def _sha256_file(path: Path) -> tuple[str, int]:
     hasher = hashlib.sha256()
     total = 0
-    with path.open("rb") as handle:
-        while chunk := handle.read(64 * 1024):
-            total += len(chunk)
-            hasher.update(chunk)
+    try:
+        with path.open("rb") as handle:
+            while chunk := handle.read(64 * 1024):
+                total += len(chunk)
+                hasher.update(chunk)
+    except FileNotFoundError as exc:
+        # Closes the look-before-you-leap window in inspect_sanitized_dataset:
+        # a file removed between the is_file() check and this open surfaces as
+        # a typed SanitizeError, not a raw FileNotFoundError -> 500.
+        raise SanitizeError(
+            "INGEST_SANITIZED_FILE_MISSING", f"File disappeared while hashing: {path.name}"
+        ) from exc
     return hasher.hexdigest(), total
 
 
@@ -113,12 +121,16 @@ def export_sanitized_dataset(
         )
 
     export_dir = destination_dir / f"IncidentWorkbenchSanitized_{_filename_safe(export_time)}"
-    if export_dir.exists():
+    try:
+        # exist_ok=False closes the exists()/mkdir race: a concurrent export
+        # creating the same folder surfaces as a typed conflict, not a raw
+        # FileExistsError -> 500.
+        export_dir.mkdir(parents=True, exist_ok=False)
+    except FileExistsError as exc:
         raise SanitizeError(
             "EXPORT_SANITIZED_DEST_EXISTS",
             f"Export folder already exists: {export_dir}",
-        )
-    export_dir.mkdir(parents=True)
+        ) from exc
 
     rows = conn.execute("SELECT * FROM incidents").fetchall()
     key_by_id = {
