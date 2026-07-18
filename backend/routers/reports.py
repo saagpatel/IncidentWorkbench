@@ -10,19 +10,47 @@ from uuid import uuid4
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import FileResponse
 
+from config import settings
 from database import db
 from exceptions import OllamaModelNotFoundError, OllamaUnavailableError
-from models.api import ReportGenerateRequest
+from models.api import ReportGenerateRequest, SanitizedInspectRequest
 from models.cluster import ClusterResult
+from models.federation import (
+    IncidentValidationReportItem,
+    SanitizedExportManifest,
+    SanitizedExportResult,
+)
 from models.report import MetricsResult, ReportResult
 from security.auth import AuthUser, require_roles_dependency
 from services.docx_generator import DocxGenerator
 from services.metrics import MetricsCalculator
 from services.ollama_client import OllamaClient
+from services.sanitize import (
+    SanitizeError,
+    export_sanitized_dataset,
+    inspect_sanitized_dataset,
+)
 from services.summarizer import ClusterSummarizer
+from services.validation_report import validate_all_incidents
 
 router = APIRouter(prefix="/reports", tags=["reports"])
 AdminUser = Annotated[AuthUser, Depends(require_roles_dependency({"admin"}))]
+
+
+def _sanitized_export_root() -> Path:
+    """Server-owned root for sanitized datasets (no caller-supplied paths)."""
+    root = settings.db_path.parent / "sanitized_exports"
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def _app_version() -> str:
+    try:
+        from importlib.metadata import version
+
+        return version("incident-workbench")
+    except Exception:
+        return "unknown"
 
 
 def _fallback_executive_summary(
@@ -241,3 +269,55 @@ async def download_report(report_id: str) -> FileResponse:
 
     finally:
         conn.close()
+
+
+# --- Data hygiene (federation port from IncidentReview) --------------------
+
+
+@router.get("/validation")
+async def incident_validation_report(
+    current_user: AdminUser,
+) -> list[IncidentValidationReportItem]:
+    """Per-incident timestamp-order and percent-range validation findings."""
+    del current_user
+    conn = db.get_connection()
+    try:
+        return validate_all_incidents(conn)
+    finally:
+        conn.close()
+
+
+@router.post("/sanitized-export")
+async def sanitized_export(current_user: AdminUser) -> SanitizedExportResult:
+    """Write a PII-stripped, hash-sealed dataset under the server export root."""
+    del current_user
+    conn = db.get_connection()
+    try:
+        export_time = datetime.now(timezone.utc).isoformat()
+        return export_sanitized_dataset(conn, _sanitized_export_root(), export_time, _app_version())
+    except SanitizeError as exc:
+        raise HTTPException(
+            status_code=409, detail={"code": exc.code, "message": exc.message}
+        ) from exc
+    finally:
+        conn.close()
+
+
+@router.post("/sanitized-inspect")
+async def sanitized_inspect(
+    request: SanitizedInspectRequest, current_user: AdminUser
+) -> SanitizedExportManifest:
+    """Verify a sanitized dataset's manifest, files, and hashes."""
+    del current_user
+    root = _sanitized_export_root().resolve()
+    candidate = (root / request.folder).resolve()
+    if candidate == root or not candidate.is_relative_to(root):
+        raise HTTPException(
+            status_code=400, detail="folder must be within the sanitized export root"
+        )
+    try:
+        return inspect_sanitized_dataset(candidate)
+    except SanitizeError as exc:
+        raise HTTPException(
+            status_code=400, detail={"code": exc.code, "message": exc.message}
+        ) from exc
