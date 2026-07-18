@@ -87,7 +87,41 @@ class TestAuditSurvivesFormatting:
 class TestEndpointWiring:
     """The helper working proves nothing if the route never calls it."""
 
-    def test_rejected_traversal_is_audited(self, actor, caplog):
+    @pytest.mark.parametrize(
+        ("route_name", "action"),
+        [
+            ("sanitized_import", "reports.sanitized_import"),
+            ("sanitized_inspect", "reports.sanitized_inspect"),
+        ],
+    )
+    def test_rejected_traversal_is_audited(self, actor, caplog, route_name, action):
+        import asyncio
+
+        from fastapi import HTTPException
+
+        import routers.reports as reports
+        from models.api import SanitizedInspectRequest
+
+        route = getattr(reports, route_name)
+        with caplog.at_level(logging.INFO, logger=AUDIT_LOGGER_NAME):
+            with pytest.raises(HTTPException) as exc:
+                asyncio.run(route(SanitizedInspectRequest(folder="../../etc"), actor))
+
+        assert exc.value.status_code == 400
+        records = _audit_records(caplog)
+        assert len(records) == 1
+        payload = records[0].audit
+        assert payload["action"] == action
+        assert payload["outcome"] == "failed"
+        assert payload["actor_username"] == "ops-admin"
+        assert payload["detail"]["reason"] == "path outside export root"
+
+    def test_absolute_path_cannot_escape_the_export_root(self, actor, caplog):
+        """`root / "/etc"` yields "/etc" — the guard must catch that, not just "..".
+
+        A traversal test using only `..` would pass against a guard that merely
+        stripped dot segments, so this pins the absolute-path case separately.
+        """
         import asyncio
 
         from fastapi import HTTPException
@@ -97,18 +131,53 @@ class TestEndpointWiring:
 
         with caplog.at_level(logging.INFO, logger=AUDIT_LOGGER_NAME):
             with pytest.raises(HTTPException) as exc:
-                asyncio.run(
-                    sanitized_import(
-                        SanitizedInspectRequest(folder="../../etc"),
-                        actor,
-                    )
-                )
+                asyncio.run(sanitized_import(SanitizedInspectRequest(folder="/etc"), actor))
 
         assert exc.value.status_code == 400
+        assert _audit_records(caplog)[0].audit["detail"]["folder"] == "/etc"
+
+    def test_export_audits_attempt_and_success_with_artifact(self, actor, caplog, monkeypatch):
+        """Export must name the actor AND the artifact it wrote."""
+        import asyncio
+
+        import routers.reports as reports
+        from models.federation import SanitizedExportResult
+
+        monkeypatch.setattr(
+            reports,
+            "export_sanitized_dataset",
+            lambda *a, **k: SanitizedExportResult(export_dir="exports/ds-001", incident_count=4),
+        )
+
+        with caplog.at_level(logging.INFO, logger=AUDIT_LOGGER_NAME):
+            result = asyncio.run(reports.sanitized_export(actor))
+
+        assert result.incident_count == 4
+        outcomes = [r.audit["outcome"] for r in _audit_records(caplog)]
+        assert outcomes == ["attempted", "succeeded"]
+        success = _audit_records(caplog)[1].audit
+        assert success["action"] == "reports.sanitized_export"
+        assert success["actor_username"] == "ops-admin"
+        assert success["detail"] == {"export_dir": "exports/ds-001", "incident_count": 4}
+
+    def test_export_failure_is_audited_and_still_raises(self, actor, caplog, monkeypatch):
+        import asyncio
+
+        from fastapi import HTTPException
+
+        import routers.reports as reports
+        from services.sanitize import SanitizeError
+
+        def _boom(*a, **k):
+            raise SanitizeError("EXPORT_SANITIZED_DEST_EXISTS", "already there")
+
+        monkeypatch.setattr(reports, "export_sanitized_dataset", _boom)
+
+        with caplog.at_level(logging.INFO, logger=AUDIT_LOGGER_NAME):
+            with pytest.raises(HTTPException) as exc:
+                asyncio.run(reports.sanitized_export(actor))
+
+        assert exc.value.status_code == 409
         records = _audit_records(caplog)
-        assert len(records) == 1
-        payload = records[0].audit
-        assert payload["action"] == "reports.sanitized_import"
-        assert payload["outcome"] == "failed"
-        assert payload["actor_username"] == "ops-admin"
-        assert payload["detail"]["reason"] == "path outside export root"
+        assert [r.audit["outcome"] for r in records] == ["attempted", "failed"]
+        assert records[1].audit["detail"]["code"] == "EXPORT_SANITIZED_DEST_EXISTS"

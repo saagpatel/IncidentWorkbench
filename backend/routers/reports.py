@@ -40,7 +40,33 @@ from services.validation_report import validate_all_incidents
 router = APIRouter(prefix="/reports", tags=["reports"])
 AdminUser = Annotated[AuthUser, Depends(require_roles_dependency({"admin"}))]
 
+_SANITIZED_EXPORT_ACTION = "reports.sanitized_export"
+_SANITIZED_INSPECT_ACTION = "reports.sanitized_inspect"
 _SANITIZED_IMPORT_ACTION = "reports.sanitized_import"
+
+
+def _resolve_dataset_dir(folder: str, *, actor: AuthUser, action: str) -> Path:
+    """Resolve a caller-supplied folder inside the export root, or reject it.
+
+    Single implementation so the traversal guard and its audit record cannot
+    drift apart: a future route that resolves a caller path through this helper
+    gets the rejection audited automatically rather than by remembering to.
+    """
+    root = _sanitized_export_root().resolve()
+    candidate = (root / folder).resolve()
+    # `root / folder` lets an absolute folder replace root entirely, so the
+    # is_relative_to check after resolve() is doing real work, not decoration.
+    if candidate == root or not candidate.is_relative_to(root):
+        record_audit_event(
+            action,
+            actor=actor,
+            outcome="failed",
+            detail={"folder": folder, "reason": "path outside export root"},
+        )
+        raise HTTPException(
+            status_code=400, detail="folder must be within the sanitized export root"
+        )
+    return candidate
 
 
 def _sanitized_export_root() -> Path:
@@ -296,17 +322,43 @@ async def incident_validation_report(
 @router.post("/sanitized-export")
 async def sanitized_export(current_user: AdminUser) -> SanitizedExportResult:
     """Write a PII-stripped, hash-sealed dataset under the server export root."""
-    del current_user
+    record_audit_event(_SANITIZED_EXPORT_ACTION, actor=current_user, outcome="attempted")
     conn = db.get_connection()
     try:
         export_time = datetime.now(timezone.utc).isoformat()
-        return export_sanitized_dataset(conn, _sanitized_export_root(), export_time, _app_version())
+        result = export_sanitized_dataset(
+            conn, _sanitized_export_root(), export_time, _app_version()
+        )
     except SanitizeError as exc:
+        record_audit_event(
+            _SANITIZED_EXPORT_ACTION,
+            actor=current_user,
+            outcome="failed",
+            detail={"code": exc.code},
+        )
         raise HTTPException(
             status_code=409, detail={"code": exc.code, "message": exc.message}
         ) from exc
+    except BaseException:
+        record_audit_event(
+            _SANITIZED_EXPORT_ACTION,
+            actor=current_user,
+            outcome="failed",
+            detail={"code": "UNEXPECTED"},
+        )
+        raise
     finally:
         conn.close()
+
+    # Names the artifact produced: an export writes incident data to disk, so
+    # "who exported what, and where did it land" is the whole point of the record.
+    record_audit_event(
+        _SANITIZED_EXPORT_ACTION,
+        actor=current_user,
+        outcome="succeeded",
+        detail={"export_dir": result.export_dir, "incident_count": result.incident_count},
+    )
+    return result
 
 
 @router.post("/sanitized-inspect")
@@ -314,13 +366,12 @@ async def sanitized_inspect(
     request: SanitizedInspectRequest, current_user: AdminUser
 ) -> SanitizedExportManifest:
     """Verify a sanitized dataset's manifest, files, and hashes."""
-    del current_user
-    root = _sanitized_export_root().resolve()
-    candidate = (root / request.folder).resolve()
-    if candidate == root or not candidate.is_relative_to(root):
-        raise HTTPException(
-            status_code=400, detail="folder must be within the sanitized export root"
-        )
+    # Read-only, so successful inspections are not audited — that would be noise.
+    # A rejected traversal still is: the attempt is the security signal, and the
+    # shared resolver records it.
+    candidate = _resolve_dataset_dir(
+        request.folder, actor=current_user, action=_SANITIZED_INSPECT_ACTION
+    )
     try:
         return inspect_sanitized_dataset(candidate)
     except SanitizeError as exc:
@@ -334,21 +385,9 @@ async def sanitized_import(
     request: SanitizedInspectRequest, current_user: AdminUser
 ) -> SanitizedImportSummary:
     """Load a sanitized dataset into an empty database. Destructive; admin-only."""
-    root = _sanitized_export_root().resolve()
-    candidate = (root / request.folder).resolve()
-    if candidate == root or not candidate.is_relative_to(root):
-        # Audited before the guard returns: a rejected traversal attempt against
-        # a destructive endpoint is exactly the thing worth having a record of.
-        record_audit_event(
-            _SANITIZED_IMPORT_ACTION,
-            actor=current_user,
-            outcome="failed",
-            detail={"folder": request.folder, "reason": "path outside export root"},
-        )
-        raise HTTPException(
-            status_code=400, detail="folder must be within the sanitized export root"
-        )
-
+    candidate = _resolve_dataset_dir(
+        request.folder, actor=current_user, action=_SANITIZED_IMPORT_ACTION
+    )
     record_audit_event(
         _SANITIZED_IMPORT_ACTION,
         actor=current_user,
