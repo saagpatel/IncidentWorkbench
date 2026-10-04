@@ -218,3 +218,9 @@ class JiraCsvImportRequest(BaseModel):
 
     csv_text: str = Field(..., description="Raw CSV text of the Jira export")
     mapping: JiraCsvMapping = Field(..., description="CSV-header -> incident-field mapping")
+
+
+class SanitizedInspectRequest(BaseModel):
+    """Request to verify a sanitized dataset by its export-root-relative folder."""
+
+    folder: str = Field(..., description="Dataset folder name under the sanitized export root")

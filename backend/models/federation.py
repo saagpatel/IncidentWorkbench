@@ -94,3 +94,76 @@ class JiraMappingProfileUpsert(BaseModel):
     id: int | None = None
     name: str
     mapping: JiraCsvMapping
+
+
+# --- Validation report (federation payload item 4) -------------------------
+class IncidentValidationReportItem(BaseModel):
+    """Per-incident validation findings (timestamp order, percent range)."""
+
+    id: int
+    external_id: str | None = None
+    title: str
+    warnings: list[ValidationWarning] = Field(default_factory=list)
+
+
+# --- Sanitized export (federation payload item 4) --------------------------
+class SanitizedMetrics(BaseModel):
+    """Deterministic per-incident interval metrics carried in the export."""
+
+    mttd_seconds: int | None = None
+    it_awareness_lag_seconds: int | None = None
+    mtta_seconds: int | None = None
+    time_to_mitigation_seconds: int | None = None
+    mttr_seconds: int | None = None
+
+
+class SanitizedIncident(BaseModel):
+    """A PII-stripped incident: pseudonymized categories, no free text."""
+
+    incident_key: str
+    severity: str | None = None
+    detection_source: str | None = None
+    vendor: str | None = None
+    service: str | None = None
+    impact_pct: int | None = None
+    service_health_pct: int | None = None
+    occurred_at: str | None = None
+    detected_at: str | None = None
+    it_aware_at: str | None = None
+    acknowledged_at: str | None = None
+    mitigated_at: str | None = None
+    resolved_at: str | None = None
+    metrics: SanitizedMetrics
+    warning_count: int = 0
+
+
+class SanitizedWarning(BaseModel):
+    """A validation warning code attributed to a pseudonymized incident (no details)."""
+
+    incident_key: str
+    code: str
+
+
+class SanitizedFileInfo(BaseModel):
+    """Integrity record for one file in a sanitized dataset."""
+
+    filename: str
+    bytes: int
+    sha256: str
+
+
+class SanitizedExportManifest(BaseModel):
+    """Manifest describing and hash-sealing a sanitized dataset."""
+
+    manifest_version: int
+    app_version: str
+    export_time: str
+    incident_count: int
+    files: list[SanitizedFileInfo]
+
+
+class SanitizedExportResult(BaseModel):
+    """Outcome of a sanitized export: where it landed and how many incidents."""
+
+    export_dir: str
+    incident_count: int
