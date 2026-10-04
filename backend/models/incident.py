@@ -37,5 +37,17 @@ class Incident(BaseModel):
     description: str = ""
     occurred_at: datetime
     resolved_at: datetime | None = None
+    # Lifecycle timestamps for the five-interval metric suite (federation
+    # port from IncidentReview). All optional; intervals compute only when
+    # both endpoints are present.
+    detected_at: datetime | None = None
+    it_aware_at: datetime | None = None
+    acknowledged_at: datetime | None = None
+    mitigated_at: datetime | None = None
+    # Attribution fields for pain scoring and repeat-offender analysis.
+    vendor: str | None = None
+    service: str | None = None
+    impact_pct: int | None = Field(default=None, ge=0, le=100)
+    service_health_pct: int | None = Field(default=None, ge=0, le=100)
     raw_data: dict = Field(default_factory=dict)
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
