@@ -98,6 +98,22 @@ class TestImportHappyPath:
         assert (summary.inserted, summary.updated) == (0, 1)
         assert conn.execute("SELECT COUNT(*) c FROM incidents").fetchone()["c"] == 1
 
+    def test_reimport_with_filled_resolve_updates_not_duplicates(self, conn):
+        # The realistic quarterly workflow: an open incident (no external_id
+        # mapped) is later resolved. The synthetic id must stay stable so the
+        # row updates in place rather than silently duplicating.
+        m = JiraCsvMapping(title="Summary", start_ts="Created", resolve_ts="Resolved")
+        import_jira_csv(conn, "Summary,Created,Resolved\nDB stall,2026-01-01T00:00:00Z,\n", m)
+        summary = import_jira_csv(
+            conn,
+            "Summary,Created,Resolved\nDB stall,2026-01-01T00:00:00Z,2026-01-01T02:00:00Z\n",
+            m,
+        )
+        assert (summary.inserted, summary.updated) == (0, 1)
+        assert conn.execute("SELECT COUNT(*) c FROM incidents").fetchone()["c"] == 1
+        row = conn.execute("SELECT resolved_at FROM incidents").fetchone()
+        assert row["resolved_at"] == "2026-01-01T02:00:00+00:00"
+
 
 class TestSkipAndWarn:
     def test_missing_title_row_skipped(self, conn):
@@ -159,6 +175,22 @@ class TestPreserveOnEmpty:
         assert row["vendor"] == "acme"  # preserved
         assert row["impact_pct"] == 80  # preserved
         assert row["resolved_at"] == "2026-01-01T01:00:00+00:00"  # preserved
+
+    def test_update_blank_severity_preserves_existing(self, conn):
+        # A blank severity cell on update must NOT downgrade a stored SEV1 to
+        # UNKNOWN (a mapping profile for a project that doesn't track severity).
+        m = _mapping()
+        import_jira_csv(
+            conn,
+            "Key,Summary,Priority,Created\nINC-1,First,SEV1,2026-01-01T00:00:00Z\n",
+            m,
+        )
+        import_jira_csv(
+            conn,
+            "Key,Summary,Priority,Created\nINC-1,First,,2026-01-01T00:00:00Z\n",
+            m,
+        )
+        assert _incident(conn, "INC-1")["severity"] == "SEV1"
 
 
 class TestConflicts:
