@@ -55,3 +55,8 @@ htmlcov/
 
 # PyInstaller artifacts
 backend/*.spec
+
+# uv resolves this on every `uv run`, and it is deliberately not tracked.
+# Without this rule every test run leaves the tree dirty, which reads as a real
+# change and has already misled one verification pass.
+backend/uv.lock
