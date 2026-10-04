@@ -5,6 +5,7 @@ from datetime import datetime
 from pydantic import BaseModel, Field, model_validator
 
 from models.cluster import ClusterRunResult
+from models.federation import JiraCsvMapping
 from models.incident import Incident, Severity
 from models.report import MetricsResult
 
@@ -202,3 +203,18 @@ class AuthSessionResponse(BaseModel):
 
     user: AuthUserResponse
     csrf_token: str
+
+
+# Federation port (IncidentReview -> IncidentWorkbench): offline Jira CSV import.
+class JiraCsvPreviewRequest(BaseModel):
+    """Request to preview a Jira CSV export before mapping."""
+
+    csv_text: str = Field(..., description="Raw CSV text of the Jira export")
+    max_rows: int = Field(default=20, ge=1, le=1000, description="Sample rows to return")
+
+
+class JiraCsvImportRequest(BaseModel):
+    """Request to import a Jira CSV export under a column mapping."""
+
+    csv_text: str = Field(..., description="Raw CSV text of the Jira export")
+    mapping: JiraCsvMapping = Field(..., description="CSV-header -> incident-field mapping")

@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 
 from config import settings
 from database import db
@@ -18,15 +18,25 @@ from exceptions import (
 )
 from models.api import (
     IngestResponse,
+    JiraCsvImportRequest,
+    JiraCsvPreviewRequest,
     JiraIngestRequest,
     SlackExportIngestRequest,
     SlackIngestRequest,
     StatuspageIngestRequest,
     ZendeskIngestRequest,
 )
+from models.federation import (
+    JiraCsvPreview,
+    JiraImportSummary,
+    JiraMappingProfile,
+    JiraMappingProfileUpsert,
+)
 from models.incident import IncidentSource
 from security.auth import AuthUser, require_roles_dependency
+from services import mapping_profiles
 from services.jira_client import JiraClient
+from services.jira_csv_import import import_jira_csv, preview_jira_csv
 from services.normalizer import IncidentNormalizer
 from services.slack_client import SlackClient
 from services.statuspage_client import StatuspageClient
@@ -517,3 +527,83 @@ async def ingest_from_zendesk(
         incidents_updated=updated,
         errors=errors,
     )
+
+
+# --- Offline Jira CSV import (federation port from IncidentReview) ---------
+
+
+@router.post("/jira-csv/preview")
+async def preview_jira_csv_export(
+    request: JiraCsvPreviewRequest, current_user: AdminUser
+) -> JiraCsvPreview:
+    """Return CSV headers and a bounded row sample to drive the mapping UI."""
+    del current_user
+    return preview_jira_csv(request.csv_text, request.max_rows)
+
+
+@router.post("/jira-csv/import")
+async def import_jira_csv_export(
+    request: JiraCsvImportRequest, current_user: AdminUser
+) -> JiraImportSummary:
+    """Import incidents from a Jira CSV export under a column mapping."""
+    del current_user
+    conn = db.get_connection()
+    try:
+        return import_jira_csv(conn, request.csv_text, request.mapping)
+    finally:
+        conn.close()
+
+
+@router.get("/jira-csv/mappings")
+async def list_jira_mappings(current_user: AdminUser) -> list[JiraMappingProfile]:
+    """List saved Jira CSV column mappings."""
+    del current_user
+    conn = db.get_connection()
+    try:
+        return mapping_profiles.list_profiles(conn)
+    finally:
+        conn.close()
+
+
+@router.post("/jira-csv/mappings")
+async def upsert_jira_mapping(
+    request: JiraMappingProfileUpsert, current_user: AdminUser
+) -> JiraMappingProfile:
+    """Create (id omitted) or update (id present) a saved mapping."""
+    del current_user
+    conn = db.get_connection()
+    try:
+        return mapping_profiles.upsert_profile(conn, request)
+    except mapping_profiles.MappingProfileInvalid as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    except mapping_profiles.MappingProfileNotFound as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+    finally:
+        conn.close()
+
+
+@router.get("/jira-csv/mappings/{profile_id}")
+async def get_jira_mapping(profile_id: int, current_user: AdminUser) -> JiraMappingProfile:
+    """Get a saved mapping by id."""
+    del current_user
+    conn = db.get_connection()
+    try:
+        return mapping_profiles.get_profile(conn, profile_id)
+    except mapping_profiles.MappingProfileNotFound as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+    finally:
+        conn.close()
+
+
+@router.delete("/jira-csv/mappings/{profile_id}")
+async def delete_jira_mapping(profile_id: int, current_user: AdminUser) -> dict[str, bool]:
+    """Delete a saved mapping by id."""
+    del current_user
+    conn = db.get_connection()
+    try:
+        mapping_profiles.delete_profile(conn, profile_id)
+        return {"deleted": True}
+    except mapping_profiles.MappingProfileNotFound as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+    finally:
+        conn.close()
